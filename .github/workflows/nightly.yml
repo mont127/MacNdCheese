@@ -245,7 +245,7 @@ jobs:
         # bundle-aarchx.sh. Pinned to a commit like every other download here; bump
         # AARCHX_REF to ship a newer one.
         env:
-          AARCHX_REF: 610ab4ce8bb3590382ad989ea40b60be3c786e19
+          AARCHX_REF: c66885372056e1fc70e7c9e2427b61ea7dca1180
         run: |
           git clone --quiet --filter=blob:none https://github.com/mont127/AArchX.git aarchx-src
           git -C aarchx-src checkout --quiet --detach "$AARCHX_REF"
