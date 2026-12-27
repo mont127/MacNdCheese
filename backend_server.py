@@ -5023,9 +5023,48 @@ def _ea_app_dir(prefix) -> Path:
 # 64-bit body decoded as 32-bit and faulted. That is the same root cause as the EA App
 # installer's 1603, which now runs to completion.
 
+STEAM_WINE_LOG = LOG_DIR / "Steam-wine.log"
+# what steam.exe asserts when it could not start steamwebhelper.exe, its whole UI
+_STEAM_UI_FAILD_MSG = b"m_hCEFHandle != INVALID_PROCESS_HANDLE"
+
+
+def _steam_ui_faild() -> bool:
+    """True when the current/last Steam run could not start steamwebhelper.exe.
+
+    Bradar thats a steam.exe thats alive with NO window at all: "Open Steam" looks like it
+    does nothing, every time, n reinstalling Steam was the only way out."""
+    try:
+        with STEAM_WINE_LOG.open("rb") as fh:
+            return _STEAM_UI_FAILD_MSG in fh.read(16 * 1024 * 1024)
+    except OSError:
+        return False
+
+
+def _watch_steam_ui(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[str, Any], started: float) -> None:
+    """Restart Steam ONCE, with its repair on, if its UI process could not start.
+
+    Bradar only while its still the same launch n steam is still up a moment later, so a user
+    who pressed Close Steam dont get it back from the dead."""
+    for _ in range(60):
+        time.sleep(2)
+        if _steam_started_ts != started:
+            return
+        if not _steam_ui_faild():
+            continue
+        time.sleep(3)
+        if _steam_started_ts != started or not _steam_is_running():
+            return
+        log("Steam could not start steamwebhelper.exe (no window) -> restarting it once with its file repair on")
+        try:
+            _launch_steam_unified(prefix, bottle_cfg, {**params, "wait_ready": False, "_ui_retryd": True})
+        except Exception as exc:
+            log(f"steam repair restart failed: {exc}")
+        return
+
+
 def _launch_steam_unified(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[str, Any]) -> Any:
     """Launch Steam through the unified wine so its CEF renders via DXMT."""
-    global _steam_process, _steam_started_silent, _steam_prefix, _steam_started_ts
+    global _steam_process, _steam_started_silent, _steam_prefix, _steam_started_ts, _steam_is_client
     bt = _unified_build_dir()
     steam_dir = _steam_dir(prefix)
     # SELF-HEAL: client present but the PREVIOUS launch crash-STORMED -> re-seed clean (the launch cmd
@@ -5039,6 +5078,13 @@ def _launch_steam_unified(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[
     # a FALLBACK when the last run crash-stormed (a stale GPU blob CAN reintroduce a startup GPU
     # crash). same crash-storm signal as the client re-seed below.
     _wipe_gpucache = False
+    # Bradar .crash is Steams own "last run died" marker: with it Steam checks the CRC of its
+    # files n re-downloads the bad ones, without it "Verifying file sizes only" n a damaged
+    # steamwebhelper.exe stays damaged for ever. our Close Steam allways leaves one, so its
+    # still dropped on a normal launch, but NEVER when the last run realy went wrong.
+    _repair_cliant = _steam_ui_faild()
+    if _repair_cliant:
+        log("Steam had no UI last run (steamwebhelper.exe did not start) -> letting Steam repair its files")
     try:
         if (steam_dir / "steamclient.dll").exists():
             _dmp = steam_dir / "dumps"
@@ -5055,6 +5101,7 @@ def _launch_steam_unified(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[
                                                 or any(_dmp.glob("assert_steam.exe*.dmp")))
             if _dumps > 15_000_000 or _steam_crashed:
                 _wipe_gpucache = True
+                _repair_cliant = True
                 log(f"Steam crashed last run (steam.exe dump={bool(_steam_crashed)}, {_dumps // 1_000_000}MB total) -> wiping GPUCache")
     except Exception as _exc:
         log(f"steam self-heal check failed (non-fatal): {_exc}")
@@ -5157,7 +5204,8 @@ def _launch_steam_unified(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[
         log(f"steam svcfix.py write failed (non-fatal): {_exc}")
     silent = bool(params.get("silent", False))
     steam_args = STEAM_SILENT_ARGS if silent else "-tcp"
-    log_path = str(LOG_DIR / "Steam-wine.log")
+    log_path = str(STEAM_WINE_LOG)
+    _crash_marker_line = "touch .crash\n" if _repair_cliant else "rm -f .crash 2>/dev/null\n"
     # match the proven steam-unified-run.sh: kill the server then wipe the CEF caches
     # Bradar (incl userdata GPUCache) so Steam comes up clean on the spoofed GPU + DXMT
     _gpucache_wipe_line = (f"find userdata -type d -name GPUCache -prune -exec rm -rf {{}} + 2>/dev/null\n"
@@ -5177,7 +5225,7 @@ def _launch_steam_unified(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[
         # and, the server still dead, the Wow6432Node\\Valve link in user.reg (_ensure_valve_link)
         f"{_valve_link_cmd}"
         f"cd {shlex.quote(str(steam_dir))} || exit 1\n"
-        f"rm -f .crash 2>/dev/null\n"
+        f"{_crash_marker_line}"
         # Bradar keep config/htmlcache (the CEF compiled-UI cache) so steam dont re-cache +
         # re-JIT the whole panorama UI every boot. also KEEP appcache/httpcache (etag-validated
         # library metadata + images) so the library paints faster on later boots -- only nuke the
@@ -5205,6 +5253,12 @@ def _launch_steam_unified(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[
         f"{shlex.quote(wine)} regedit {shlex.quote(str(_batch_reg_path))} >/dev/null 2>&1\n"
         f"{shlex.quote(wine)} steam.exe {steam_args} > {shlex.quote(log_path)} 2>&1"
     )
+    # Bradar the shell takes some seconds to start the new log, n till then the old runs assert
+    # is still in there -> _watch_steam_ui would restart a healthy Steam over it
+    try:
+        STEAM_WINE_LOG.unlink()
+    except OSError:
+        pass
     log(f"Launching Steam (unified/DXMT, backend={game_backend}, silent={silent})")
     proc = subprocess.Popen(_x86_argv(["/bin/bash", "-lc", cmd], env), env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -5213,8 +5267,12 @@ def _launch_steam_unified(prefix: str, bottle_cfg: Dict[str, Any], params: Dict[
     _steam_started_silent = silent
     _steam_prefix = str(prefix)
     _steam_started_ts = time.time()
+    _steam_is_client = True
     if silent:
         _ensure_steam_idle_watchdog()
+    elif not params.get("_ui_retryd"):     # silent runs with -no-browser, it has no UI to miss
+        threading.Thread(target=_watch_steam_ui, args=(prefix, bottle_cfg, dict(params), _steam_started_ts),
+                         daemon=True, name="steam-ui-watch").start()
     if params.get("wait_ready"):
         ready, status = _wait_steam_ready(prefix, cap_s=int(params.get("ready_cap_s", 240)))
         return {"pid": proc.pid, "log_path": log_path, "already_running": False,
@@ -5229,9 +5287,18 @@ def _steam_is_running() -> bool:
         return True
     # Bradar otherwise we scan the real process table - the wine steam client show up as
     # "steam.exe -tcp" so we anchor on line start n we dont match the webhelper or the SteamService bradar
+    # only a client out of OUR engine counts, a Steam in CrossOver has the same title
     try:
-        out = subprocess.run(["ps", "-Ao", "command"], capture_output=True, text=True, timeout=6).stdout
-        return any(_is_steam_client_cmdline(line) for line in out.splitlines())
+        out = subprocess.run(["ps", "-Ao", "pid=,command="], capture_output=True, text=True, timeout=6).stdout
+        rootz = _mnc_engine_roots()
+        for line in out.splitlines():
+            pid, _, title = line.strip().partition(" ")
+            title = title.lstrip()
+            if _is_steam_client_cmdline(title):
+                exe = _pid_executable(int(pid))
+                if any(r in exe or r in title for r in rootz):
+                    return True
+        return False
     except Exception:
         return False
 
@@ -5239,8 +5306,11 @@ def _steam_is_running() -> bool:
 def _is_steam_client_cmdline(line: str) -> bool:
     """Rosetta Wine rewrites its title to "steam.exe -tcp"; a process AArchX runs keeps
     ocerz's own argv, "<ocerz> -path <loader> -- <loader> steam.exe -tcp", so there the
-    client is the loader's first argument instead."""
-    if line.startswith("steam.exe"):
+    client is the loader's first argument instead.
+
+    Bradar after Steam updates itself it starts itself again by FULL path, so from then on
+    the title is "C:\\Program Files (x86)\\Steam\\steam.exe -tcp"."""
+    if line.startswith("steam.exe") or re.match(r"[A-Za-z]:(?:(?!\.exe)[^\"])*\\steam\.exe(\s|$)", line, re.I):
         return True
     _, sep, guest = line.partition(" -- ")
     return bool(sep) and re.search(r"/wine steam\.exe(\s|$)", guest) is not None
@@ -6253,6 +6323,7 @@ def cmd_launch_game(params: Dict[str, Any]) -> Any:
 
 
 _steam_process: Optional[subprocess.Popen] = None
+_steam_is_client = False   # _steam_process was the real Steam client, not a custom launcher
 # ── Background-Steam power management (field report: Hafliss) ──────────────
 # A silent-launched Steam kept its full CEF/steamwebhelper stack running
 # forever after games quit — Activity Monitor showed "wine" at ~2700 energy
@@ -6274,7 +6345,7 @@ def cmd_launch_steam(params: Dict[str, Any]) -> Any:
 
     Mirrors the logic in MacNCheese.py  MainWindow.launch_steam().
     """
-    global _steam_process, _steam_started_silent, _steam_prefix, _steam_started_ts, _auto_stop_steam
+    global _steam_process, _steam_started_silent, _steam_prefix, _steam_started_ts, _auto_stop_steam, _steam_is_client
 
     prefix = params.get("prefix")
     retina_mode = params.get("retina_mode", False)
@@ -6285,8 +6356,10 @@ def cmd_launch_steam(params: Dict[str, Any]) -> Any:
     if not prefix:
         raise ValueError("Missing 'prefix' parameter")
 
-    # Check if Steam is already running
-    if _steam_process is not None and _steam_process.poll() is None:
+    # Check if Steam is already running. Bradar a steam.exe that never got its UI up dont
+    # count, answering "already running" for that one is a button that does nothing for ever.
+    if (_steam_process is not None and _steam_process.poll() is None
+            and not (_steam_is_client and _steam_ui_faild())):
         # Bradar even when its our OWN steam thats already up, honour wait_ready so a
         # game launch dont race ahead of [Logged On] (the "[API loaded no]" bug).
         if params.get("wait_ready"):
@@ -6347,6 +6420,7 @@ def cmd_launch_steam(params: Dict[str, Any]) -> Any:
             start_new_session=True,
         )
         _steam_process = proc
+        _steam_is_client = False
         _steam_started_silent = False  # custom launchers are user-visible; never auto-stop
         _steam_prefix = str(prefix)
         _steam_started_ts = time.time()
@@ -6437,6 +6511,7 @@ def cmd_launch_steam(params: Dict[str, Any]) -> Any:
     )
 
     _steam_process = proc
+    _steam_is_client = False
     _steam_started_silent = silent
     _steam_prefix = str(prefix)
     _steam_started_ts = time.time()
@@ -6585,7 +6660,7 @@ def _wait_steam_ready(prefix: str, cap_s: int = 240) -> tuple:
 def cmd_launch_launcher(params: Dict[str, Any]) -> Any:
     """Launch the custom launcher_exe for a non-steam bottle.
     Falls back to a plain wine explorer if none is set."""
-    global _steam_process
+    global _steam_process, _steam_is_client
 
     prefix = params.get("prefix")
     retina_mode = params.get("retina_mode", False)
@@ -6632,6 +6707,7 @@ def cmd_launch_launcher(params: Dict[str, Any]) -> Any:
         start_new_session=True,
     )
     _steam_process = proc
+    _steam_is_client = False
     log(f"Custom launcher PID {proc.pid}, log at {log_path}")
     return {"pid": proc.pid, "log_path": log_path, "already_running": False}
 
@@ -9065,10 +9141,14 @@ def _ensure_steam_idle_watchdog() -> None:
 
 
 def cmd_get_steam_running(_params: Dict[str, Any]) -> Any:
-    global _steam_process
+    global _steam_process, _steam_is_client
     running = _steam_process is not None and _steam_process.poll() is None
     if _steam_process is not None and not running:
         _steam_process = None
+    # Bradar Steam restarts itself after an update n the shell we started ends with the old
+    # one. the button said "Open Steam" while Steam was up, so look for the client itself too.
+    if not running and _steam_is_client:
+        running = _steam_is_client = _steam_is_running()
     return {"running": running}
 
 
